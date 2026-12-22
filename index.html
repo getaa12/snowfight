@@ -21,30 +21,120 @@ button{background:#e63950;color:#fff;cursor:pointer}
   <div id="note">Move with WASD or arrows. Click to throw.<br>Phone: drag on the left, tap on the right.</div>
 </div>
 <button id="invite">Copy invite link</button>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
 const $ = id => document.getElementById(id), c = $('c'), g = c.getContext('2d');
-let ws, me, world, state, scale = 1, ox = 0, oy = 0, keys = {}, stick = null;
+let link, me, world, state, scale = 1, ox = 0, oy = 0, keys = {}, stick = null;
 $('room').value = new URLSearchParams(location.search).get('room') || Math.random().toString(36).slice(2,7);
 
+const W = 1200, H = 800, R = 18, WIN = 10;
+const WALLS = [[260,180,140,40],[800,180,140,40],[260,580,140,40],[800,580,140,40],[580,330,40,140],[120,370,100,40],[980,370,100,40]];
+const hitsWall = (x, y, r) => WALLS.some(([a,b,w,h]) =>
+  Math.hypot(x - Math.max(a, Math.min(x, a+w)), y - Math.max(b, Math.min(y, b+h))) < r);
+
+function spawn(p) {
+  do { p.x = 40 + Math.random()*(W-80); p.y = 40 + Math.random()*(H-80); } while (hitsWall(p.x, p.y, R+5));
+  p.hp = 3; p.safe = Date.now() + 1500;
+}
+
+const room = { players: new Map(), balls: [], msg: '', until: 0 };
+let nextId = 1;
+function connect(out) {
+  let p;
+  return {
+    message(m) {
+      if (!m) return;
+      if (m.t === 'join' && !p) {
+        if (room.players.size >= 12) return;
+        p = { id: nextId++, send: out, name: String(m.name || 'Player').slice(0, 12), score: 0, dx: 0, dy: 0, cool: 0 };
+        spawn(p); room.players.set(p.id, p);
+        out({ t: 'hello', id: p.id, W, H, walls: WALLS });
+      } else if (p && m.t === 'move') {
+      const x = Number(m.x) || 0, y = Number(m.y) || 0, l = Math.max(1, Math.hypot(x, y));
+      p.dx = x / l; p.dy = y / l;
+    } else if (p && m.t === 'throw' && Date.now() > p.cool && Date.now() > room.until) {
+      const a = Number(m.a);
+      if (!Number.isFinite(a)) return;
+      p.cool = Date.now() + 450; p.safe = 0;
+      room.balls.push({ x: p.x, y: p.y, vx: Math.cos(a)*18, vy: Math.sin(a)*18, o: p.id, life: 32 });
+    }
+    },
+    close() { if (p) room.players.delete(p.id); }
+  };
+}
+const receive = m => {
+  if (m.t === 'hello') { me = m.id; world = m; $('menu').style.display = 'none'; $('invite').style.display = 'block'; }
+  else state = m;
+};
+const fail = text => { state = null; link = null; $('menu').style.display = 'grid'; $('play').disabled = false; $('note').textContent = text; };
 $('play').onclick = () => {
   $('play').disabled = true;
-  $('note').textContent = 'Connecting. A sleeping free server can take a minute.';
-  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
-  ws.onopen = () => ws.send(JSON.stringify({ t:'join', name:$('name').value, room:$('room').value }));
-  ws.onmessage = e => {
-    const m = JSON.parse(e.data);
-    if (m.t === 'hello') { me = m.id; world = m; $('menu').style.display = 'none'; $('invite').style.display = 'block'; }
-    else state = m;
-  };
-  ws.onclose = () => { state = null; $('menu').style.display = 'grid'; $('play').disabled = false;
-    $('note').textContent = 'Disconnected, or the room is full (12 players). Join again.'; };
+  $('note').textContent = 'Connecting...';
+  const id = 'snowbattle-' + $('room').value.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+  const join = { t:'join', name:$('name').value };
+  const hostPeer = new Peer(id);
+  hostPeer.on('open', () => {
+    const local = connect(receive);
+    link = m => local.message(m);
+    hostPeer.on('connection', conn => {
+      const player = connect(o => conn.open && conn.send(o));
+      conn.on('data', m => player.message(m));
+      conn.on('close', player.close);
+    });
+setInterval(() => {
+      const now = Date.now();
+      {
+        const ps = [...room.players.values()];
+        for (const p of ps) {
+          const x = Math.max(R, Math.min(W-R, p.x + p.dx*7)), y = Math.max(R, Math.min(H-R, p.y + p.dy*7));
+          if (!hitsWall(x, p.y, R)) p.x = x;
+          if (!hitsWall(p.x, y, R)) p.y = y;
+        }
+        room.balls = room.balls.filter(b => {
+          b.x += b.vx; b.y += b.vy;
+          if (--b.life < 0 || b.x < 0 || b.y < 0 || b.x > W || b.y > H || hitsWall(b.x, b.y, 6)) return false;
+          const t = ps.find(p => p.id !== b.o && Math.hypot(p.x-b.x, p.y-b.y) < R+7);
+          if (!t) return true;
+          if (now < t.safe) return false;
+          if (--t.hp <= 0) {
+            const s = room.players.get(b.o);
+            if (s && ++s.score >= WIN) {
+              room.msg = s.name + ' wins the snow battle!'; room.until = now + 5000;
+              ps.forEach(q => { q.score = 0; spawn(q); });
+              room.balls = [];
+            } else spawn(t);
+          }
+          return false;
+        });
+        if (now < room.until) room.balls = [];
+        const state = ({ t: 'state', msg: now < room.until ? room.msg : '',
+          p: ps.map(p => [p.id, p.name, Math.round(p.x), Math.round(p.y), p.hp, p.score, now < p.safe ? 1 : 0]),
+          b: room.balls.map(b => [Math.round(b.x), Math.round(b.y)]) });
+        ps.forEach(p => p.send(state));
+      }
+    }, 33);
+    
+    
+    local.message(join);
+  });
+  hostPeer.on('error', e => {
+    if (e.type !== 'unavailable-id') { if (!link) fail('Could not connect (' + e.type + '). Reload and try again.'); return; }
+    const guest = new Peer();
+    guest.on('error', e => fail('Could not join (' + e.type + '). Reload and try again.'));
+    guest.on('open', () => {
+      const conn = guest.connect(id);
+      conn.on('open', () => { link = m => conn.send(m); conn.send(join); });
+      conn.on('data', receive);
+      conn.on('close', () => fail('The host left. Reload to start again.'));
+    });
+  });
 };
 $('invite').onclick = () => {
-  const link = location.origin + '/?room=' + encodeURIComponent($('room').value);
-  navigator.clipboard.writeText(link).then(() => $('invite').textContent = 'Link copied', () => $('invite').textContent = link);
+  const url = location.origin + location.pathname + '?room=' + encodeURIComponent($('room').value);
+  navigator.clipboard.writeText(url).then(() => $('invite').textContent = 'Link copied', () => $('invite').textContent = url);
 };
 
-const send = o => ws && ws.readyState === 1 && ws.send(JSON.stringify(o));
+const send = o => link && link(o);
 function move() {
   const k = (a,b) => keys[a] || keys[b] ? 1 : 0;
   send({ t:'move', x:k('KeyD','ArrowRight') - k('KeyA','ArrowLeft'), y:k('KeyS','ArrowDown') - k('KeyW','ArrowUp') });
