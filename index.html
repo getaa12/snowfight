@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Snow Battle</title>
+<link href="https://fonts.googleapis.com/css2?family=Lilita+One&display=swap" rel="stylesheet">
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#24406b;color:#14284a;font-family:"Lilita One",system-ui,sans-serif}
+canvas{display:block;width:100%;height:100%;touch-action:none;cursor:crosshair}
+#menu{position:fixed;inset:0;display:grid;place-content:center;gap:12px;text-align:center;background:#dcebf7;padding:20px}
+h1{font-size:clamp(3rem,12vw,6rem);margin:0;text-shadow:0 5px 0 #fff;font-weight:400}
+input,button{font:inherit;font-size:1.2rem;padding:12px;border-radius:10px;border:3px solid #14284a}
+button{background:#e63950;color:#fff;cursor:pointer}
+#invite{position:fixed;right:10px;bottom:10px;font-size:1rem;display:none}
+</style></head><body>
+<canvas id="c"></canvas>
+<div id="menu">
+  <h1>Snow Battle</h1>
+  <input id="name" placeholder="Your name" maxlength="12">
+  <input id="room" placeholder="Room code" maxlength="20">
+  <button id="play">Join the fight</button>
+  <div id="note">Move with WASD or arrows. Click to throw.<br>Phone: drag on the left, tap on the right.</div>
+</div>
+<button id="invite">Copy invite link</button>
+<script>
+const $ = id => document.getElementById(id), c = $('c'), g = c.getContext('2d');
+let ws, me, world, state, scale = 1, ox = 0, oy = 0, keys = {}, stick = null;
+$('room').value = new URLSearchParams(location.search).get('room') || Math.random().toString(36).slice(2,7);
+
+$('play').onclick = () => {
+  $('play').disabled = true;
+  $('note').textContent = 'Connecting. A sleeping free server can take a minute.';
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host);
+  ws.onopen = () => ws.send(JSON.stringify({ t:'join', name:$('name').value, room:$('room').value }));
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.t === 'hello') { me = m.id; world = m; $('menu').style.display = 'none'; $('invite').style.display = 'block'; }
+    else state = m;
+  };
+  ws.onclose = () => { state = null; $('menu').style.display = 'grid'; $('play').disabled = false;
+    $('note').textContent = 'Disconnected, or the room is full (12 players). Join again.'; };
+};
+$('invite').onclick = () => {
+  const link = location.origin + '/?room=' + encodeURIComponent($('room').value);
+  navigator.clipboard.writeText(link).then(() => $('invite').textContent = 'Link copied', () => $('invite').textContent = link);
+};
+
+const send = o => ws && ws.readyState === 1 && ws.send(JSON.stringify(o));
+function move() {
+  const k = (a,b) => keys[a] || keys[b] ? 1 : 0;
+  send({ t:'move', x:k('KeyD','ArrowRight') - k('KeyA','ArrowLeft'), y:k('KeyS','ArrowDown') - k('KeyW','ArrowUp') });
+}
+onkeydown = e => { if (!e.repeat) { keys[e.code] = true; move(); } };
+onkeyup = e => { keys[e.code] = false; move(); };
+onblur = () => { keys = {}; move(); };
+c.onpointerdown = e => {
+  if (e.pointerType === 'touch' && e.clientX < innerWidth/2) { stick = { id:e.pointerId, x:e.clientX, y:e.clientY }; return; }
+  const p = state && state.p.find(p => p[0] === me);
+  if (p) send({ t:'throw', a: Math.atan2((e.clientY-oy)/scale - p[3], (e.clientX-ox)/scale - p[2]) });
+};
+c.onpointermove = e => {
+  if (stick && e.pointerId === stick.id) send({ t:'move', x:(e.clientX-stick.x)/40, y:(e.clientY-stick.y)/40 });
+};
+c.onpointerup = c.onpointercancel = e => { if (stick && e.pointerId === stick.id) { stick = null; send({t:'move',x:0,y:0}); } };
+
+const dot = (x,y,r,f) => { g.fillStyle = f; g.beginPath(); g.arc(x,y,r,0,7); g.fill(); };
+const text = (s,x,y,size,f='#14284a') => { g.fillStyle = f; g.font = size+'px "Lilita One",system-ui'; g.fillText(s,x,y); };
+const colors = ['#e63950','#1f7ae0','#1fa35b','#f08c00','#8e44ad','#00838f'];
+
+function draw() {
+  requestAnimationFrame(draw);
+  c.width = innerWidth; c.height = innerHeight;
+  if (!state || !world) return;
+  scale = Math.min(c.width/world.W, c.height/world.H);
+  ox = (c.width - world.W*scale)/2; oy = (c.height - world.H*scale)/2;
+  g.setTransform(scale,0,0,scale,ox,oy);
+  g.fillStyle = '#eef6fd'; g.fillRect(0,0,world.W,world.H);
+  for (const [x,y,w,h] of world.walls) {
+    g.fillStyle = '#9dbbd8'; g.beginPath(); g.roundRect(x,y+8,w,h,14); g.fill();
+    g.fillStyle = '#fff'; g.beginPath(); g.roundRect(x,y,w,h,14); g.fill();
+  }
+  g.textAlign = 'center';
+  for (const [id,name,x,y,hp,,safe] of state.p) {
+    g.globalAlpha = safe ? .5 : 1;
+    dot(x,y+7,18,'#b9d0e6');
+    dot(x,y,18,colors[id % colors.length]);
+    dot(x,y-9,11,'#ffd9b8'); dot(x-4,y-10,2,'#14284a'); dot(x+4,y-10,2,'#14284a');
+    dot(x,y-22,6,'#fff');
+    text(id === me ? name + ' (you)' : name, x, y-36, 18);
+    for (let i=0;i<3;i++) dot(x-12+i*12, y+29, 4, i<hp ? '#e63950' : '#b9d0e6');
+    g.globalAlpha = 1;
+  }
+  for (const [x,y] of state.b) { dot(x,y+5,7,'#9dbbd8'); dot(x,y,8,'#fff'); g.strokeStyle='#5d84ad'; g.lineWidth=2; g.stroke(); }
+  g.textAlign = 'left';
+  text('First to 10', 16, 32, 22);
+  [...state.p].sort((a,b) => b[5]-a[5]).forEach((p,i) => text(p[1] + '  ' + p[5], 16, 60+i*24, 20, colors[p[0] % colors.length]));
+  if (state.msg) { g.textAlign = 'center'; text(state.msg, world.W/2, 110, 52, '#e63950'); }
+}
+draw();
+</script></body></html>
